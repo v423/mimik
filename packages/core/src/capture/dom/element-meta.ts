@@ -7,11 +7,16 @@ const SKIP_TEXT = 'script, style, [hidden], [aria-hidden="true"]';
 const LINE_SELECTOR =
   'address, article, aside, blockquote, dd, div, dl, dt, fieldset, figcaption, figure, footer, form, h1, h2, h3, h4, h5, h6, header, legend, li, main, nav, ol, option, p, pre, section, table, td, th, tr, ul';
 
+const isTag = <T extends HTMLElement>(el: Element, tag: string): el is T => el.tagName?.toUpperCase() === tag;
+
 export function getCleanText(el: HTMLElement): string | null {
-  if (el instanceof HTMLInputElement) return null;
-  const walker = document.createTreeWalker(el, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
+  if (isTag<HTMLInputElement>(el, 'INPUT')) return null;
+  const doc = el.ownerDocument ?? document;
+  const walker = doc.createTreeWalker(el, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
     acceptNode: (node) =>
-      node instanceof Element && node.matches(SKIP_TEXT) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT,
+      node.nodeType === Node.ELEMENT_NODE && (node as Element).matches(SKIP_TEXT)
+        ? NodeFilter.FILTER_REJECT
+        : NodeFilter.FILTER_ACCEPT,
   });
   const finish = (text: string) => {
     const tidy = text.replace(/\s+/g, ' ').trim();
@@ -20,8 +25,8 @@ export function getCleanText(el: HTMLElement): string | null {
   let line = '';
   let owner: Element | null = null;
   for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-    if (node instanceof Element) {
-      if (node.tagName === 'BR') {
+    if (node.nodeType === Node.ELEMENT_NODE) {
+      if ((node as Element).tagName === 'BR') {
         const done = finish(line);
         if (done) return done;
         line = '';
@@ -63,12 +68,10 @@ export function extractElementMeta(el: HTMLElement, atEvent?: FrozenRect): Eleme
   } catch {
     cssSelector = el.tagName?.toLowerCase() ?? 'unknown';
   }
-  const isField =
-    el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || el instanceof HTMLSelectElement;
+  const input = isTag<HTMLInputElement>(el, 'INPUT');
+  const isField = input || isTag<HTMLTextAreaElement>(el, 'TEXTAREA') || isTag<HTMLSelectElement>(el, 'SELECT');
   const fixedValue =
-    el instanceof HTMLInputElement && (el.readOnly || el.disabled) && !isSensitiveField(el) && !isRedactedField(el)
-      ? el.value
-      : '';
+    input && (el.readOnly || el.disabled) && !isSensitiveField(el) && !isRedactedField(el) ? el.value : '';
   return {
     source: 'dom',
     tag: el.tagName?.toLowerCase() ?? 'unknown',
@@ -77,13 +80,13 @@ export function extractElementMeta(el: HTMLElement, atEvent?: FrozenRect): Eleme
     ariaLabel: el.getAttribute('aria-label'),
     label: isField ? getFieldLabel(el) || fixedValue || null : null,
     placeholder: el.getAttribute('placeholder'),
-    altText: el instanceof HTMLImageElement ? el.alt : el.getAttribute('title'),
+    altText: isTag<HTMLImageElement>(el, 'IMG') ? el.alt : el.getAttribute('title'),
     name: el.getAttribute('name'),
     role: el.getAttribute('role') || (el.tagName?.toLowerCase() ?? null),
-    href: el instanceof HTMLAnchorElement ? el.href : null,
-    inputType: el instanceof HTMLInputElement ? el.type : null,
+    href: isTag<HTMLAnchorElement>(el, 'A') ? el.href : null,
+    inputType: input ? el.type : null,
     dataTestId: el.getAttribute('data-testid') || el.getAttribute('data-test-id') || el.getAttribute('data-qa') || null,
     rect,
-    devicePixelRatio: window.devicePixelRatio,
+    devicePixelRatio: el.ownerDocument?.defaultView?.devicePixelRatio ?? window.devicePixelRatio,
   };
 }

@@ -69,6 +69,14 @@ function bundleStep(step: Step, options: BundleOptions, secrets: readonly string
       ...meta,
       href: meta.href ? shareUrl(meta.href) : null,
       textContent: ownText && options.stripInputValues ? scrubValues(ownText, secrets) : ownText,
+      ...(meta.framePath
+        ? {
+            framePath: meta.framePath.map((frame) => ({
+              ...frame,
+              ...(frame.src !== undefined ? { src: frame.src ? shareUrl(frame.src) || null : null } : {}),
+            })),
+          }
+        : {}),
     };
   }
 

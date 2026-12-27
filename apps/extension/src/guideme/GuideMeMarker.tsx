@@ -1,4 +1,5 @@
 import { useLayoutEffect, useRef } from 'react';
+import { ancestorWindows, targetRectInWindow } from './target-rect';
 
 const PAD = 6;
 const GAP = 10;
@@ -19,7 +20,7 @@ export function GuideMeMarker({ target, description, number }: GuideMeMarkerProp
       const box = highlight.current;
       const tag = label.current;
       if (!box || !tag) return;
-      const rect = target.getBoundingClientRect();
+      const rect = targetRectInWindow(target);
       Object.assign(box.style, {
         left: `${rect.left - PAD}px`,
         top: `${rect.top - PAD}px`,
@@ -41,12 +42,24 @@ export function GuideMeMarker({ target, description, number }: GuideMeMarkerProp
     };
 
     place();
-    window.addEventListener('scroll', place, true);
-    const resize = new ResizeObserver(place);
-    resize.observe(document.documentElement);
+    const windows = ancestorWindows(target);
+    const observers: ResizeObserver[] = [];
+    for (const win of windows) {
+      win.addEventListener('scroll', place, true);
+      win.addEventListener('resize', place);
+      const docEl = win.document?.documentElement;
+      if (docEl) {
+        const resize = new ResizeObserver(place);
+        resize.observe(docEl);
+        observers.push(resize);
+      }
+    }
     return () => {
-      window.removeEventListener('scroll', place, true);
-      resize.disconnect();
+      for (const win of windows) {
+        win.removeEventListener('scroll', place, true);
+        win.removeEventListener('resize', place);
+      }
+      for (const observer of observers) observer.disconnect();
     };
   }, [target]);
 

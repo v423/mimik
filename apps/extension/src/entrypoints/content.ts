@@ -71,11 +71,24 @@ function createTabMessageHandler(
         sendResponse({ stopped: true });
         return true;
 
-      case TabMessage.CAPTURE_NOW:
-        if (window.self !== window.top) return false;
-        session.captureNow();
-        sendResponse({ queued: session.isActive });
+      case TabMessage.GET_CAPTURE_TARGET:
+        sendResponse({ priority: session.isActive ? session.captureTargetPriority() : 0 });
         return true;
+
+      case TabMessage.CAPTURE_NOW: {
+        if (!session.isActive) {
+          if (msg.targeted === true) {
+            sendResponse({ queued: false });
+            return true;
+          }
+          return false;
+        }
+        const minPriority = window.self === window.top ? 1 : 2;
+        if (msg.targeted !== true && session.captureTargetPriority() < minPriority) return false;
+        session.captureNow();
+        sendResponse({ queued: true });
+        return true;
+      }
 
       case TabMessage.START_BLUR:
         if (window.self === window.top) blurManager.start();
@@ -127,7 +140,7 @@ export default defineContentScript({
   matches: ['<all_urls>'],
   allFrames: true,
   matchAboutBlank: true,
-  runAt: 'document_idle',
+  runAt: 'document_end',
 
   main() {
     document.dispatchEvent(new CustomEvent(CLEANUP_EVENT));
@@ -152,7 +165,8 @@ export default defineContentScript({
       card?.unmount();
     });
 
-    window.addEventListener('beforeunload', () => session.stop());
+    window.addEventListener('pagehide', () => void session.flushAndStop());
+    window.addEventListener('beforeunload', () => void session.flushAndStop());
     browser.runtime.onMessage.addListener(handleTabMessage);
 
     logger.info('Content script loaded →', window.location.href);

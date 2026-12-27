@@ -11,7 +11,7 @@ export class GuideMeOverlay {
   show(description: string, stepNumber: number, targetElement: HTMLElement | null): void {
     this.clear();
     if (!targetElement) return;
-    targetElement.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    targetElement.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
     this.timer = setTimeout(
       () => this.page.render(<GuideMeMarker target={targetElement} description={description} number={stepNumber} />),
       SCROLL_SETTLE_MS,

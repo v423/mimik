@@ -3,9 +3,14 @@ import { browser } from '#imports';
 
 type ScriptPath = Extract<PublicPath, `${string}.js`>;
 
-export function executeScript(tabId: number, files: ScriptPath[], allFrames = true): Promise<unknown> {
+export function executeScript(
+  tabId: number,
+  files: ScriptPath[],
+  allFrames = true,
+  frameIds?: number[],
+): Promise<unknown> {
   return browser.scripting.executeScript({
-    target: { tabId, allFrames },
+    target: frameIds ? { tabId, frameIds } : { tabId, allFrames },
     files,
   });
 }

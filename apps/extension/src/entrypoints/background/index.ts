@@ -10,7 +10,14 @@ import { rewriteSelection } from '@/core/capture/ai/rewrite';
 import { validateApiKey } from '@/core/capture/ai/validate';
 import { CaptureState } from '@/core/capture/machine';
 import { stepRequiresManual } from '@/core/guideme/manual';
-import { advanceSession, cancelSession, completeSession, getSession, startSession } from '@/core/guideme/session';
+import {
+  advanceSession,
+  cancelSession,
+  completeSession,
+  type GuideMeSession,
+  getSession,
+  startSession,
+} from '@/core/guideme/session';
 import { actionSteps } from '@/core/guides/blocks';
 import {
   createGuide,
@@ -22,7 +29,9 @@ import {
   softDeleteGuide,
 } from '@/core/guides/service';
 import type { Step } from '@/core/guides/types';
+import { shouldNavigateGuideMeTab } from '@/guideme/tab-navigation';
 import { getActiveTab } from '@/lib/browser-api/get-active-tab';
+import { getTab } from '@/lib/browser-api/get-tab';
 import { localStorage } from '@/lib/browser-api/local-storage';
 import { openSidebar } from '@/lib/browser-api/open-sidebar';
 import { queryTabs } from '@/lib/browser-api/query-tabs';
@@ -54,6 +63,7 @@ import {
   broadcastClearBlur,
   broadcastDetachCapture,
   broadcastDetachCaptureAndFlush,
+  captureNowOnTab,
   injectContentScript,
   isInjectableTab,
   showNotificationOnTab,
@@ -255,7 +265,7 @@ export default defineBackground(() => {
       await waitUntilReady();
       if (getStateUpdate().state !== CaptureState.RECORDING) return;
       const tab = await getActiveTab();
-      if (tab?.id) await sendMessageToTab(tab.id, { type: TabMessage.CAPTURE_NOW });
+      if (tab?.id) await captureNowOnTab(tab.id);
     },
   });
 
@@ -341,7 +351,13 @@ export default defineBackground(() => {
 
   onMessage('captureStep', async ({ data, sender }) => {
     await waitUntilReady();
-    return handleCaptureStep(data, sender.tab?.id, sender.tab?.url);
+    const tabId = sender.tab?.id;
+    const rawTabUrl =
+      sender.tab?.url ||
+      sender.tab?.pendingUrl ||
+      (tabId !== undefined ? (await getTab(tabId).catch(() => undefined))?.url : undefined);
+    const tabUrl = isRecordableUrl(rawTabUrl) ? rawTabUrl : undefined;
+    return handleCaptureStep(data, tabId, tabUrl);
   });
 
   onMessage('removeStep', async ({ data }) => {
@@ -381,7 +397,7 @@ export default defineBackground(() => {
     await startSession(data.guideId, steps.length, firstStep, await resolveManual(firstStep));
 
     const activeTab = await getActiveTab();
-    if (activeTab?.id && firstStep.url) {
+    if (activeTab?.id && shouldNavigateGuideMeTab(firstStep, activeTab.url)) {
       await updateTab(activeTab.id, { url: firstStep.url });
     }
 
@@ -390,8 +406,8 @@ export default defineBackground(() => {
 
   onMessage('guideMeStepCompleted', async ({ data }) => {
     const sessionData = await localStorage.get(['guideMeSession']);
-    const session = sessionData.guideMeSession as { guideId: string } | undefined;
-    if (!session) return { advanced: false };
+    const session = sessionData.guideMeSession as GuideMeSession | undefined;
+    if (!session?.active || session.activeStepIndex !== data.stepIndex) return { advanced: false };
 
     const steps = actionSteps(await getStepsForGuide(session.guideId));
     const nextIndex = data.stepIndex + 1;
@@ -409,7 +425,7 @@ export default defineBackground(() => {
     await advanceSession(nextStep, nextIndex, await resolveManual(nextStep));
 
     const currentTab = await getActiveTab();
-    if (currentTab?.id && nextStep.url && nextStep.url !== currentTab.url) {
+    if (currentTab?.id && shouldNavigateGuideMeTab(nextStep, currentTab.url)) {
       await updateTab(currentTab.id, { url: nextStep.url });
     }
 
@@ -423,7 +439,7 @@ export default defineBackground(() => {
 
   onMessage('guideMeGoTo', async ({ data }) => {
     const sessionData = await localStorage.get(['guideMeSession']);
-    const session = sessionData.guideMeSession as { guideId: string } | undefined;
+    const session = sessionData.guideMeSession as GuideMeSession | undefined;
     if (!session) return { moved: false };
 
     const steps = actionSteps(await getStepsForGuide(session.guideId));
@@ -432,7 +448,7 @@ export default defineBackground(() => {
     await advanceSession(target, data.stepIndex, await resolveManual(target));
 
     const currentTab = await getActiveTab();
-    if (currentTab?.id && target.url && target.url !== currentTab.url) {
+    if (currentTab?.id && shouldNavigateGuideMeTab(target, currentTab.url)) {
       await updateTab(currentTab.id, { url: target.url });
     }
 

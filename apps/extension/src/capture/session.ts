@@ -32,6 +32,7 @@ export class CaptureSession {
 
   start(guideId: string): void {
     if (this.disabled) return;
+    if (this.isActive && this.activeGuideId === guideId) return;
     if (this.isActive) {
       this.stop();
     }
@@ -46,6 +47,15 @@ export class CaptureSession {
 
   captureNow(): void {
     this.capture?.captureNow();
+  }
+
+  captureTargetPriority(): number {
+    return this.capture?.captureTargetPriority?.() ?? 0;
+  }
+
+  flushAndStop(): Promise<void> {
+    this.capture?.flushImmediate?.();
+    return this.stop();
   }
 
   stop(): Promise<void> {
@@ -77,6 +87,7 @@ export class CaptureSession {
   }
 
   dispose(): void {
+    this.capture?.flushImmediate?.();
     this.stop();
     clearTimeout(this.frameAnswerGrace);
     this.stopAnsweringFrames();
