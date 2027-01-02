@@ -13,7 +13,7 @@ import {
   isTextField,
   isTooLarge,
 } from '@/core/capture/dom/element-utils';
-import { locateFrame, placeInTab } from '@/core/capture/dom/frame-placement';
+import { placeInTab, resolveFrameTarget } from '@/core/capture/dom/frame-placement';
 import { isReplayedClick, replayClick, replayInit, shouldInterceptClick } from '@/core/capture/events/click-intercept';
 import { keyCombo } from '@/core/capture/key-combo';
 import type { CaptureSink } from '@/core/capture/sink';
@@ -31,12 +31,42 @@ const MAC = /Mac/i.test(navigator.platform);
 const DRAG_MIN_PX = 30;
 const PAINT_FRAMES = 3;
 const CAPTURE_BUDGET_MS = 2500;
-const EMBED_TAGS = new Set(['IFRAME', 'EMBED', 'OBJECT']);
-const EMBED_SELECTOR = 'iframe, embed, object';
+const EMBED_TAGS = new Set(['IFRAME', 'FRAME', 'EMBED', 'OBJECT']);
+const EMBED_SELECTOR = 'iframe, frame, embed, object';
+
+function isEmbedElement(el: Element | null): boolean {
+  return !!el && EMBED_TAGS.has(el.tagName.toUpperCase());
+}
+
+function deepActiveElement(doc: Document = document): Element | null {
+  let active = doc.activeElement;
+  while (active?.shadowRoot?.activeElement) {
+    active = active.shadowRoot.activeElement;
+  }
+  return active;
+}
 
 function focusInEmbed(): boolean {
-  const active = document.activeElement;
-  return !!active && EMBED_TAGS.has(active.tagName);
+  return isEmbedElement(deepActiveElement());
+}
+
+function followAnchorDefault(target: HTMLElement, init: PointerEventInit): void {
+  if (init.ctrlKey || init.metaKey || init.altKey || (init.button ?? 0) !== 0) return;
+  const anchor = target.closest('a[href]') as HTMLAnchorElement | null;
+  if (!anchor || anchor.hasAttribute('download')) return;
+  const rawHref = anchor.getAttribute('href') ?? '';
+  if (!rawHref || rawHref === '#' || rawHref.startsWith('javascript:')) return;
+  if (rawHref.startsWith('#')) {
+    window.location.hash = rawHref;
+    return;
+  }
+  if (anchor.target === '_blank') {
+    window.open(anchor.href, '_blank', 'noopener');
+    return;
+  }
+  if (anchor.href) {
+    window.location.href = anchor.href;
+  }
 }
 
 function sleep(ms: number): Promise<void> {
@@ -60,6 +90,8 @@ let lastClickTime = 0;
 export interface CaptureHandle {
   stop: () => Promise<void>;
   captureNow: () => void;
+  captureTargetPriority: () => number;
+  flushImmediate: () => void;
 }
 
 const PASSIVE_CAPTURE = { capture: true, passive: true } as const;
@@ -88,7 +120,7 @@ class CaptureController {
 
   constructor(
     private guideId: string,
-    isTopFrame: boolean,
+    private isTopFrame: boolean,
     private sink: CaptureSink,
   ) {
     this.input = new InputSession(guideId, sink);
@@ -99,31 +131,23 @@ class CaptureController {
       ['keydown', this.onKeydown.bind(this), ACTIVE_CAPTURE],
       ['input', this.onInput.bind(this), PASSIVE_CAPTURE],
       ['focusout', this.onFocusOut.bind(this), PASSIVE_CAPTURE],
+      ['copy', this.onClipboard.bind(this), PASSIVE_CAPTURE],
+      ['paste', this.onClipboard.bind(this), PASSIVE_CAPTURE],
+      ['cut', this.onClipboard.bind(this), PASSIVE_CAPTURE],
+      ['pointerdown', this.onPointerDown.bind(this), PASSIVE_CAPTURE],
+      ['pointerup', this.onPointerUp.bind(this), PASSIVE_CAPTURE],
+      ['pointermove', this.onPointerMove.bind(this), PASSIVE_CAPTURE],
+      ['dragend', this.onDragEnd.bind(this), PASSIVE_CAPTURE],
+      ['mouseover', this.onMouseOver.bind(this), PASSIVE_CAPTURE],
+      ['mouseout', this.onMouseOut.bind(this), PASSIVE_CAPTURE],
+      ['blur', this.onWindowBlur.bind(this), PASSIVE_CAPTURE],
     ];
-    if (isTopFrame) {
-      this.listeners.push(
-        ['copy', this.onClipboard.bind(this), PASSIVE_CAPTURE],
-        ['paste', this.onClipboard.bind(this), PASSIVE_CAPTURE],
-        ['cut', this.onClipboard.bind(this), PASSIVE_CAPTURE],
-        ['pointerdown', this.onPointerDown.bind(this), PASSIVE_CAPTURE],
-        ['pointerup', this.onPointerUp.bind(this), PASSIVE_CAPTURE],
-        ['pointermove', this.onPointerMove.bind(this), PASSIVE_CAPTURE],
-        ['dragend', this.onDragEnd.bind(this), PASSIVE_CAPTURE],
-        ['mouseover', this.onMouseOver.bind(this), PASSIVE_CAPTURE],
-        ['mouseout', this.onMouseOut.bind(this), PASSIVE_CAPTURE],
-      );
-      localStorage
-        .get(['targetColor'])
-        .then(({ targetColor }) => {
-          if (typeof targetColor === 'string' && targetColor) this.ring.setColor(targetColor);
-        })
-        .catch(() => {});
-    }
     localStorage
-      .get(['recordKeys', 'recordTyping'])
-      .then(({ recordKeys, recordTyping }) => {
+      .get(['recordKeys', 'recordTyping', 'targetColor'])
+      .then(({ recordKeys, recordTyping, targetColor }) => {
         this.recordKeys = recordKeys === true;
         this.recordTyping = recordTyping !== false;
+        if (typeof targetColor === 'string' && targetColor) this.ring.setColor(targetColor);
       })
       .catch(() => {});
     browser.storage.local.onChanged.addListener(this.onSettingsChanged);
@@ -135,12 +159,17 @@ class CaptureController {
   private capture(action: StepAction, target: HTMLElement, point?: { x: number; y: number }) {
     const atEvent = freezeRect(target);
     return async () => {
-      const placement = locateFrame();
+      const frameTarget = resolveFrameTarget();
       const elementMeta = extractElementMeta(target, atEvent);
+      const resolved = await frameTarget;
       return this.sink.captureStep({
         guideId: this.guideId,
         action,
-        elementMeta: placeInTab(point ? { ...elementMeta, clickPoint: point } : elementMeta, await placement),
+        elementMeta: placeInTab(
+          point ? { ...elementMeta, clickPoint: point } : elementMeta,
+          resolved.placement,
+          resolved.framePath,
+        ),
         domContext: extractDOMContext(target, action),
       });
     };
@@ -173,23 +202,32 @@ class CaptureController {
     if (!(raw instanceof Element) || isMimikElement(raw)) return null;
     const target = findFocusableAncestor(raw);
     if (target === document.body || target === document.documentElement) return null;
-    if (EMBED_TAGS.has(target.tagName) || isTooLarge(target)) return null;
+    if (isEmbedElement(target) || isTooLarge(target)) return null;
     if (target.querySelector(EMBED_SELECTOR)) return null;
     return target;
   }
 
   private onMouseOver(e: Event) {
-    const target = this.hoverTarget(eventTarget(e));
+    const raw = eventTarget(e);
+    if (isEmbedElement(raw)) this.pointer = null;
+    const target = this.hoverTarget(raw);
     if (target === this.hovered) return;
     this.hovered = target;
     if (this.busy) return;
-    if (target && !focusInEmbed()) this.ring.show(target);
+    if (target) this.ring.show(target);
     else this.ring.hide();
   }
 
   private onMouseOut(e: Event) {
     const related = (e as MouseEvent).relatedTarget;
+    if (!related) this.pointer = null;
     if (related instanceof Element && this.hovered?.contains(related)) return;
+    this.hovered = null;
+    this.ring.hide();
+  }
+
+  private onWindowBlur(e: Event) {
+    if (e.target !== window) return;
     this.hovered = null;
     this.ring.hide();
   }
@@ -214,26 +252,21 @@ class CaptureController {
 
     if (isTextField(target)) {
       const atEvent = freezeRect(target);
-      this.enqueue(async () => {
-        if (this.input.active && this.input.target !== target) await this.input.finalize();
-        if (!this.input.active) await this.input.start(target, atEvent);
-      });
+      const switching = this.input.hasPendingOrActive && !this.input.isTracking(target);
+      if (!this.input.isTracking(target)) {
+        if (!switching) this.input.begin(target, atEvent);
+        this.enqueue(async () => {
+          if (switching) await this.input.finalize();
+          if (!this.input.active) await this.input.start(target, atEvent);
+        });
+      }
       return false;
     }
 
-    if (isNavigatingClick(target)) {
-      me.preventDefault();
-      me.stopImmediatePropagation();
-      const href = (target.closest('a[href]') as HTMLAnchorElement | null)?.href;
-      this.enqueue(this.capture('click', target, { x: me.clientX, y: me.clientY }), () => {
-        if (href) window.location.href = href;
-      });
-      return false;
-    }
-
+    const navigating = isNavigatingClick(target);
     const task = this.capture('click', target, { x: me.clientX, y: me.clientY });
 
-    if (!shouldInterceptClick(target, me)) {
+    if (!navigating && !shouldInterceptClick(target, me)) {
       this.enqueue(task);
       return false;
     }
@@ -242,9 +275,14 @@ class CaptureController {
     me.stopImmediatePropagation();
     const init = replayInit(me);
     this.enqueue(task, (result) => {
-      const reaction = watchPageReaction();
+      const reaction = navigating ? null : watchPageReaction();
       this.press.replay(press);
-      replayClick(target, init);
+      const allowDefault = replayClick(target, init);
+      if (navigating && allowDefault) {
+        followAnchorDefault(target, init);
+        return;
+      }
+      if (!reaction) return;
       const stepId = result && typeof result === 'object' && 'stepId' in result ? String(result.stepId) : null;
       if (!stepId) return;
       reaction
@@ -268,8 +306,8 @@ class CaptureController {
     const target = resolved instanceof HTMLElement ? resolved : document.activeElement;
     if (!target || !(target instanceof HTMLElement) || isMimikElement(target)) return;
 
-    if (this.input.active && (ke.key === 'Enter' || ke.key === 'Escape')) {
-      this.enqueue(() => this.input.finalize());
+    if (this.input.hasPendingOrActive && (ke.key === 'Enter' || ke.key === 'Escape')) {
+      void this.input.finalize(true);
       return;
     }
 
@@ -300,41 +338,78 @@ class CaptureController {
     if (target instanceof HTMLInputElement && (target.type === 'checkbox' || target.type === 'radio')) return;
     if (!this.recordTyping) return;
 
-    if (this.input.active && this.input.target !== target) {
-      this.enqueue(() => this.input.finalize());
+    if (this.input.isTracking(target)) {
+      this.input.update(target);
+      return;
     }
 
-    if (!this.input.active) {
-      this.enqueue(() => this.input.start(target));
-    } else {
-      this.input.update(target);
+    if (this.input.hasPendingOrActive) {
+      this.enqueue(async () => {
+        await this.input.finalize();
+        await this.input.start(target);
+        this.input.update(target);
+      });
+      return;
     }
+
+    this.input.begin(target);
+    this.input.update(target);
+    this.enqueue(() => this.input.start(target));
   }
 
   private onFocusOut(e: Event) {
-    if (!this.input.active) return;
+    if (!this.input.hasPendingOrActive) return;
     const related = (e as FocusEvent).relatedTarget;
-    if (related instanceof Element && related === this.input.target) return;
+    if (related instanceof HTMLElement && this.input.isTracking(related)) return;
+    if (!document.hasFocus() || !this.input.target?.isConnected) {
+      void this.input.finalize(true);
+      return;
+    }
     this.enqueue(() => this.input.finalize());
   }
 
   private onClipboard(e: Event) {
     const resolved = eventTarget(e);
-    const target = resolved instanceof HTMLElement ? resolved : document.activeElement;
-    if (!target || !(target instanceof HTMLElement) || isMimikElement(target)) return;
+    const target = resolved instanceof HTMLElement ? resolved : deepActiveElement();
+    if (!target || !(target instanceof HTMLElement) || isEmbedElement(target) || isMimikElement(target)) return;
     this.enqueue(this.capture(e.type as 'copy' | 'paste' | 'cut', target));
   }
 
   private onPointerMove(e: Event) {
     const pe = e as PointerEvent;
+    const raw = eventTarget(pe);
+    if (isEmbedElement(raw)) {
+      this.pointer = null;
+      return;
+    }
     this.pointer = { x: pe.clientX, y: pe.clientY };
+  }
+
+  captureTargetPriority(): number {
+    const point = this.pointer;
+    const atPoint = point ? document.elementFromPoint(point.x, point.y) : null;
+    if (atPoint && !isEmbedElement(atPoint) && !isMimikElement(atPoint)) return 3;
+
+    const active = deepActiveElement();
+    if (isEmbedElement(active)) return 0;
+
+    const hasSpecificActive = !!active && active !== document.body && active !== document.documentElement;
+    if ((document.hasFocus() || hasSpecificActive) && active && !isMimikElement(active)) return 2;
+
+    return this.isTopFrame ? 1 : 0;
   }
 
   captureNow() {
     const point = this.pointer ?? undefined;
-    const raw = point ? document.elementFromPoint(point.x, point.y) : document.activeElement;
-    const target = raw && !isMimikElement(raw) ? findFocusableAncestor(raw) : document.body;
-    this.enqueue(this.capture('click', target, point));
+    const atPoint = point ? document.elementFromPoint(point.x, point.y) : null;
+    const usePoint = !!atPoint && !isEmbedElement(atPoint) && !isMimikElement(atPoint);
+    const raw = usePoint ? atPoint : deepActiveElement();
+    const target = raw && !isEmbedElement(raw) && !isMimikElement(raw) ? findFocusableAncestor(raw) : document.body;
+    this.enqueue(this.capture('click', target, usePoint ? point : undefined));
+  }
+
+  flushImmediate(): void {
+    void this.input.finalize(true);
   }
 
   private onPointerDown(e: Event) {
@@ -358,7 +433,7 @@ class CaptureController {
 
     if (dx >= DRAG_MIN_PX || dy >= DRAG_MIN_PX) {
       const target = findFocusableAncestor(this.dragStartElement);
-      if (!isMimikElement(target)) this.enqueue(this.capture('drag', target));
+      if (!isMimikElement(target) && !isEmbedElement(target)) this.enqueue(this.capture('drag', target));
     }
 
     this.dragStartX = this.dragStartY = null;
@@ -367,7 +442,7 @@ class CaptureController {
 
   private onDragEnd(e: Event) {
     const target = eventTarget(e);
-    if (!target || isMimikElement(target)) return;
+    if (!target || isMimikElement(target) || isEmbedElement(target)) return;
     this.enqueue(this.capture('drag', findFocusableAncestor(target)));
   }
 
@@ -378,6 +453,7 @@ class CaptureController {
       window.removeEventListener(event, handler, opts);
     }
     this.hovered = null;
+    this.pointer = null;
     this.ring.dispose();
     this.queue.add(() => this.input.finalize());
     return this.queue.onIdle();
@@ -393,5 +469,7 @@ export function startCapture(
   return {
     stop: () => controller.stop(),
     captureNow: () => controller.captureNow(),
+    captureTargetPriority: () => controller.captureTargetPriority(),
+    flushImmediate: () => controller.flushImmediate(),
   };
 }

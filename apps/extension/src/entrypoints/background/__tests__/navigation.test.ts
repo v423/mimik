@@ -13,6 +13,7 @@ const { listeners, capture, tabs } = vi.hoisted(() => {
   };
 });
 
+const attachCaptureToFrame = vi.fn();
 const injectContentScript = vi.fn();
 const sendMessageToTab = vi.fn();
 
@@ -30,6 +31,7 @@ vi.mock('@/lib/browser-api/send-message-to-tab', () => ({
 
 vi.mock('../actor', () => ({ getActor: () => actor, waitUntilReady: () => Promise.resolve() }));
 vi.mock('../tab-manager', () => ({
+  attachCaptureToFrame: (...args: unknown[]) => attachCaptureToFrame(...args),
   injectContentScript: (id: number) => injectContentScript(id),
   isInjectableTab: () => true,
 }));
@@ -74,9 +76,23 @@ describe('URL tracking', () => {
     expect(url()).toBe('https://app.test/c');
   });
 
-  it('ignores a subframe navigation', async () => {
-    await listeners.get('navigated')?.({ frameId: 3, tabId: 1, url: 'https://ads.test' });
+  it('ignores a subframe navigation for URL tracking while activating capture on that subframe', async () => {
+    const guideId = actor.getSnapshot().context.currentGuideId;
+    await listeners.get('navigated')?.({ frameId: 3, tabId: 1, url: 'https://ads.test/modal' });
     expect(url()).toBe('https://app.test/a');
+    expect(attachCaptureToFrame).toHaveBeenCalledWith(1, 3, guideId, 'https://ads.test/modal');
+  });
+
+  it('ignores an SPA route change inside a subframe', async () => {
+    await listeners.get('pushState')?.({ frameId: 4, tabId: 1, url: 'https://ads.test/modal/step-2' });
+    expect(url()).toBe('https://app.test/a');
+  });
+
+  it('does not attach capture to a subframe while paused', async () => {
+    actor.send({ type: 'PAUSE_CAPTURE', reason: 'manual' });
+    await listeners.get('navigated')?.({ frameId: 3, tabId: 1, url: 'https://ads.test/modal' });
+    expect(url()).toBe('https://app.test/a');
+    expect(attachCaptureToFrame).not.toHaveBeenCalled();
   });
 
   it('ignores a page finishing in a background tab', async () => {

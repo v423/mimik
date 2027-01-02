@@ -4,6 +4,7 @@ import type {
   CalloutVariant,
   DescriptionSource,
   ElementMeta,
+  FrameHint,
   ScreenshotBounds,
   Step,
 } from '@/core/guides/types';
@@ -229,6 +230,32 @@ function parseStep(value: unknown, index: number, stripInputValues: boolean): Bu
   return step;
 }
 
+const MAX_FRAME_DEPTH = 16;
+
+function parseFrameHint(value: unknown): FrameHint | null {
+  if (!isObject(value)) return null;
+  const hint: FrameHint = {};
+  const cssSelector = str(value.cssSelector);
+  if (cssSelector) hint.cssSelector = cssSelector;
+  if (value.id !== undefined) hint.id = str(value.id) ?? null;
+  if (value.name !== undefined) hint.name = str(value.name) ?? null;
+  if (value.title !== undefined) hint.title = str(value.title) ?? null;
+  if (value.dataTestId !== undefined) hint.dataTestId = str(value.dataTestId) ?? null;
+  if (value.src !== undefined) hint.src = safeUrl(value.src) || null;
+  const index = num(value.index);
+  if (index !== undefined && Number.isInteger(index) && index >= 0 && index <= MAX_DIMENSION) hint.index = index;
+  return Object.keys(hint).length > 0 ? hint : null;
+}
+
+function parseFramePath(value: unknown): FrameHint[] | undefined {
+  if (!Array.isArray(value) || value.length === 0) return undefined;
+  const hints = value
+    .slice(0, MAX_FRAME_DEPTH)
+    .map(parseFrameHint)
+    .filter((item): item is FrameHint => item !== null);
+  return hints.length > 0 ? hints : undefined;
+}
+
 function parseElementMeta(value: unknown): ElementMeta | null {
   if (!isObject(value)) return null;
   const tag = str(value.tag);
@@ -236,6 +263,7 @@ function parseElementMeta(value: unknown): ElementMeta | null {
   if (!tag || !cssSelector) return null;
 
   const nullableStr = (v: unknown): string | null => str(v) ?? null;
+  const framePath = parseFramePath(value.framePath);
 
   return {
     tag,
@@ -253,6 +281,7 @@ function parseElementMeta(value: unknown): ElementMeta | null {
     rect: bounds(value.rect) ?? { x: 0, y: 0, width: 0, height: 0 },
     devicePixelRatio: positive(value.devicePixelRatio) ?? 1,
     ...(point(value.clickPoint) ? { clickPoint: point(value.clickPoint) } : {}),
+    ...(framePath ? { framePath } : {}),
   };
 }
 

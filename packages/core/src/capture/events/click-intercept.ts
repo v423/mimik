@@ -38,9 +38,9 @@ export function replayInit(event: MouseEvent): PointerEventInit {
   };
 }
 
-export function replayClick(target: HTMLElement, init: PointerEventInit): void {
+export function replayClick(target: HTMLElement, init: PointerEventInit): boolean {
   if (target.isConnected && target.tabIndex >= 0) target.focus();
   const event = new PointerEvent('click', init);
   replayed.add(event);
-  target.dispatchEvent(event);
+  return target.dispatchEvent(event);
 }

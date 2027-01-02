@@ -1,6 +1,7 @@
 import { logger } from '@mimik/core/logger';
 import { isRecordableUrl } from '@/capture/recordable-tabs';
 import { isLive } from '@/core/capture/is-live';
+import { CaptureState } from '@/core/capture/machine';
 import { getTab } from '@/lib/browser-api/get-tab';
 import { onHistoryStateUpdated } from '@/lib/browser-api/on-history-state-updated';
 import { onNavigationCompleted } from '@/lib/browser-api/on-navigation-completed';
@@ -9,7 +10,7 @@ import { onTabUpdated } from '@/lib/browser-api/on-tab-updated';
 import { sendMessageToTab } from '@/lib/browser-api/send-message-to-tab';
 import { TabMessage } from '@/lib/tab-messages';
 import { getActor, waitUntilReady } from './actor';
-import { injectContentScript, isInjectableTab } from './tab-manager';
+import { attachCaptureToFrame, injectContentScript, isInjectableTab } from './tab-manager';
 
 async function inForegroundTab(tabId: number): Promise<boolean> {
   const tab = await getTab(tabId).catch(() => undefined);
@@ -18,10 +19,18 @@ async function inForegroundTab(tabId: number): Promise<boolean> {
 
 export function registerNavigationListeners() {
   onNavigationCompleted(async (details) => {
-    if (details.frameId !== 0) return;
     await waitUntilReady();
     const state = getActor().getSnapshot();
     if (!isLive(state.value)) return;
+
+    if (details.frameId !== 0) {
+      if (state.value === CaptureState.RECORDING && state.context.currentGuideId) {
+        await attachCaptureToFrame(details.tabId, details.frameId, state.context.currentGuideId, details.url);
+      }
+      return;
+    }
+
+    if (!isRecordableUrl(details.url)) return;
     if (!(await inForegroundTab(details.tabId))) return;
     logger.debug('URL changed (navigation) →', details.url);
     getActor().send({ type: 'URL_CHANGED', url: details.url });
@@ -29,6 +38,7 @@ export function registerNavigationListeners() {
 
   onHistoryStateUpdated(async (details) => {
     if (details.frameId !== 0) return;
+    if (!isRecordableUrl(details.url)) return;
     await waitUntilReady();
     const state = getActor().getSnapshot();
     if (!isLive(state.value)) return;

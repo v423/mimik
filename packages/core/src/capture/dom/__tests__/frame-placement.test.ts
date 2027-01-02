@@ -290,4 +290,99 @@ describe('placeInTab', () => {
     const original = meta();
     expect(placeInTab(original, IDENTITY)).toBe(original);
   });
+
+  it('attaches framePath even when the frame offset happens to be (0, 0)', () => {
+    const original = meta();
+    const path = [{ id: 'full-bleed-modal', src: 'https://app.test/modal' }];
+    const placed = placeInTab(original, IDENTITY, path);
+    expect(placed.framePath).toEqual(path);
+    expect(placed.rect).toEqual(original.rect);
+  });
+});
+
+describe('resolveFrameTarget for dynamic and multi-level nested iframes', () => {
+  it('collects root-to-leaf framePath metadata across nested frames', async () => {
+    vi.useFakeTimers();
+    const { resolveFrameTarget } = await import('@/core/capture/dom/frame-placement');
+    const top = fakeWindow(document);
+    answering(top);
+    const outer = embed(top, { left: 120, top: 60 });
+    outer.frame.id = 'order-frame';
+    outer.frame.setAttribute('name', 'orderName');
+    outer.frame.setAttribute('src', 'https://app.test/orders/1');
+    answering(outer.child);
+
+    const inner = embed(outer.child, { left: 40, top: 30 });
+    inner.frame.id = 'edit-user-dialog';
+    inner.frame.setAttribute('data-testid', 'user-dialog');
+    inner.frame.setAttribute('src', 'https://app.test/modals/user-edit');
+
+    const target = await settled(resolveFrameTarget(asWindow(inner.child)));
+    expect(target.resolved).toBe(true);
+    expect(target.placement).toEqual({ x: 160, y: 90, scale: 1 });
+    expect(target.framePath).toMatchObject([
+      { id: 'order-frame', name: 'orderName', src: 'https://app.test/orders/1', index: 0 },
+      { id: 'edit-user-dialog', dataTestId: 'user-dialog', src: 'https://app.test/modals/user-edit', index: 0 },
+    ]);
+  });
+
+  it('retries asking the parent frame when a dynamic parent activates after the child asks', async () => {
+    vi.useFakeTimers();
+    const { resolveFrameTarget } = await import('@/core/capture/dom/frame-placement');
+    const top = fakeWindow(document);
+    const { child } = embed(top, { left: 340, top: 210 });
+
+    const pending = resolveFrameTarget(asWindow(child));
+    await vi.advanceTimersByTimeAsync(100);
+    answering(top);
+    await vi.advanceTimersByTimeAsync(200);
+
+    await expect(pending).resolves.toMatchObject({
+      resolved: true,
+      placement: { x: 340, y: 210, scale: 1 },
+    });
+  });
+
+  it('measures same-origin nested frameElement chains synchronously with zero timeout fallback', async () => {
+    const { measureSameOriginTarget } = await import('@/core/capture/dom/frame-placement');
+    const midDoc = document.implementation.createHTMLDocument('mid');
+    const innerDoc = document.implementation.createHTMLDocument('inner');
+
+    const outerFrame = document.createElement('iframe');
+    outerFrame.id = 'outer-modal';
+    outerFrame.setAttribute('src', 'https://app.test/outer');
+    outerFrame.getBoundingClientRect = () =>
+      ({ left: 200, top: 100, x: 200, y: 100, width: 500, height: 400 }) as DOMRect;
+    Object.defineProperty(outerFrame, 'offsetWidth', { value: 500 });
+    outerFrame.style.border = '0';
+    document.body.appendChild(outerFrame);
+
+    const innerFrame = midDoc.createElement('iframe');
+    innerFrame.id = 'inner-modal';
+    innerFrame.setAttribute('src', 'https://app.test/inner');
+    innerFrame.getBoundingClientRect = () => ({ left: 50, top: 40, x: 50, y: 40, width: 300, height: 200 }) as DOMRect;
+    Object.defineProperty(innerFrame, 'offsetWidth', { value: 300 });
+    innerFrame.style.border = '0';
+    midDoc.body.appendChild(innerFrame);
+
+    const topWin = { parent: null as unknown, document } as unknown as Window;
+    (topWin as { parent: unknown }).parent = topWin;
+    Object.defineProperty(document, 'defaultView', { configurable: true, value: topWin });
+
+    const midWin = { parent: topWin, frameElement: outerFrame, document: midDoc } as unknown as Window;
+    Object.defineProperty(midDoc, 'defaultView', { configurable: true, value: midWin });
+
+    const innerWin = { parent: midWin, frameElement: innerFrame, document: innerDoc } as unknown as Window;
+    Object.defineProperty(innerDoc, 'defaultView', { configurable: true, value: innerWin });
+
+    const measured = measureSameOriginTarget(innerWin);
+    expect(measured).toMatchObject({
+      resolved: true,
+      placement: { x: 250, y: 140, scale: 1 },
+      framePath: [
+        { id: 'outer-modal', src: 'https://app.test/outer' },
+        { id: 'inner-modal', src: 'https://app.test/inner' },
+      ],
+    });
+  });
 });

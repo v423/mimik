@@ -124,6 +124,16 @@ export interface ElementNode {
   name: string | null;
 }
 
+export interface FrameHint {
+  cssSelector?: string;
+  id?: string | null;
+  name?: string | null;
+  title?: string | null;
+  dataTestId?: string | null;
+  src?: string | null;
+  index?: number;
+}
+
 export interface ElementMeta {
   source?: ElementSource;
   textContent: string | null;
@@ -145,6 +155,7 @@ export interface ElementMeta {
   window?: { title: string | null };
   ancestors?: ElementNode[];
   children?: ElementNode[];
+  framePath?: FrameHint[];
 }
 
 export function elementSource(meta: ElementMeta): ElementSource {
